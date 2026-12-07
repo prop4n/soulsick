@@ -176,6 +176,8 @@ class TransferService:
         w["bytes"] = u.bytes_transferred
         if u.remotely_queued and u.state == TransferState.QUEUED:
             place = u.place_in_queue
+            if place is not None and w["queue_place"] is not None and place < w["queue_place"]:
+                w["advanced_at"] = now
             if w["queue_since"] is None or (place is not None and (w["queue_place"] is None or place < w["queue_place"])):
                 w["queue_since"] = now
                 if w["reason"] == "queue_frozen":
@@ -191,6 +193,11 @@ class TransferService:
         reason = w["reason"] if w else None
         return {"stuck": reason is not None, "stuck_reason": reason, "stuck_since": iso_utc(w["since"]) if reason else None}
 
+    def moved_at(self, tid: int) -> datetime | None:
+        """When this download last moved: bytes received, or a better place in the peer's queue."""
+        w = self._watch.get(tid)
+        return max(w["progress_at"], w["advanced_at"] or w["progress_at"]) if w else None
+
     def stuck_count(self) -> int:
         return sum(1 for w in self._watch.values() if w["reason"])
 
@@ -202,7 +209,8 @@ class TransferService:
         return cleared
 
     async def check_stuck(self) -> None:
-        """Flags album downloads that stopped moving. Only shown to you: nothing is done automatically."""
+        """Flags album downloads that stopped moving. Only shown to you: replacing
+        a source that stopped is HunterService.check_stopped."""
         cfg = (await self.core.settings.get()).hunter
         now = datetime.now(UTC)
         async with self.core.db.session() as s:
@@ -276,12 +284,10 @@ class TransferService:
             t.error = u.error if u.state in (TransferState.FAILED, TransferState.ABORTED) else None
             if u.state == TransferState.TRANSFERRING and t.started_at is None:
                 t.started_at = datetime.now(UTC)
-            if u.state in TERMINAL:
-                t.completed_at = datetime.now(UTC)
+            # Also for a cancelled file: how long its peer stayed silent is read from it
+            t.completed_at = datetime.now(UTC) if u.state in TERMINAL else None
             if u.state == TransferState.COMPLETE and t.direction == "download":
                 self._done.add(tid)
-            else:
-                t.completed_at = None
             await s.commit()
             data = _snapshot(t)
         self.core.hub.publish("transfer", data)
@@ -515,7 +521,8 @@ def _snapshot(t: Transfer) -> dict:
 
 
 def _new_watch(transferred: int, now: datetime) -> dict:
-    return {"bytes": transferred, "progress_at": now, "queue_place": None, "queue_since": None, "reason": None, "since": None}
+    return {"bytes": transferred, "progress_at": now, "queue_place": None, "queue_since": None,
+            "advanced_at": None, "reason": None, "since": None}
 
 
 def _why(reason: str, w: dict, attempts: int, now: datetime) -> Msg:

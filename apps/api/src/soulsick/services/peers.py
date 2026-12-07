@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import case, desc, func, select
+from sqlalchemy import case, desc, func, or_, select
 
 from ..models import (
     Artist,
@@ -29,6 +29,7 @@ PROFILE_TTL = 60.0
 # A source dropped before this, without a byte, may just have been replaced quickly (by you):
 # not enough to call the peer silent. Of the sources that ever sent, 92 % did within a minute
 SILENT_AFTER = timedelta(minutes=1)
+SILENCE_FORGOTTEN = timedelta(days=30)
 
 
 class PeerService:
@@ -51,6 +52,8 @@ class PeerService:
     async def track_records(self, usernames: set[str]) -> dict[str, str]:
         """What each peer did the last time an album was asked from it: it sent (at least a
         byte), or it stayed silent until the source was dropped. Peers never asked are left out.
+        A first track asked for a race counts too: its row is detached from the source once the
+        race is over. A silence is forgotten after SILENCE_FORGOTTEN: a peer can come back.
 
         Measured on the homelab (Nov 2026): every peer announced a free slot, half of the sources
         never sent anything, and a peer's previous outcome matched the next one 45 times out of 48.
@@ -59,28 +62,36 @@ class PeerService:
             return {}
         async with self.core.db.session() as s:
             rows = (await s.execute(
-                select(
-                    Candidate.id, Candidate.username, Candidate.status, Transfer.state, Transfer.started_at,
-                    Transfer.bytes_transferred, Transfer.requested_at, Transfer.created_at, Transfer.completed_at,
+                select(Transfer, Candidate.status)
+                .outerjoin(Candidate, Transfer.candidate_id == Candidate.id)
+                .where(
+                    Transfer.username.in_(usernames), Transfer.direction == "download",
+                    # Not the files you took by hand, outside any album
+                    or_(Transfer.candidate_id.is_not(None), Transfer.release_group_id.is_not(None)),
                 )
-                .join(Transfer, Transfer.candidate_id == Candidate.id)
-                .where(Candidate.username.in_(usernames), Transfer.direction == "download")
             )).all()
-        by_candidate: dict[int, list] = defaultdict(list)
-        for row in rows:
-            by_candidate[row[0]].append(row)
-        out: dict[str, str] = {}
-        for cid in sorted(by_candidate):  # oldest first: the last outcome wins
-            ts = by_candidate[cid]
-            username, status = ts[0][1], ts[0][2]
-            if any(st == TransferState.COMPLETE or started or (sent or 0) > 0 for _, _, _, st, started, sent, *_ in ts):
-                out[username] = DELIVERED
+        sent: dict[str, list[datetime]] = defaultdict(list)
+        waits: dict[tuple, list[Transfer]] = defaultdict(list)
+        for t, status in rows:
+            if t.state == TransferState.COMPLETE or t.started_at or (t.bytes_transferred or 0) > 0:
+                sent[t.username].append(_aware(t.completed_at or t.started_at or t.requested_at or t.created_at))
+                if t.started_at:
+                    sent[t.username].append(_aware(t.started_at))
+            if t.candidate_id is None:
+                waits[(t.username, "race", t.id)].append(t)
+            elif status == CandidateStatus.FAILED:  # otherwise still waiting: nothing to say yet
+                waits[(t.username, "source", t.candidate_id)].append(t)
+        out = {u: DELIVERED for u in sent}
+        forgotten = datetime.now(UTC) - SILENCE_FORGOTTEN
+        for (username, *_), ts in waits.items():
+            asked = min(_aware(t.requested_at or t.created_at) for t in ts)
+            # Cancelled after waiting; a refusal is an answer, not a silence
+            ended = max((_aware(t.completed_at) for t in ts if t.completed_at and t.state == TransferState.ABORTED),
+                        default=None)
+            if ended is None or ended - asked < SILENT_AFTER or ended < forgotten:
                 continue
-            if status != CandidateStatus.FAILED:
-                continue  # still waiting, or given back: nothing to say yet
-            asked = min(_aware(req or created) for *_, req, created, _ in ts)
-            ended = max((_aware(done) for *_, done in ts if done), default=None)
-            if ended and ended - asked >= SILENT_AFTER:
+            # It sent us something meanwhile (the files before this one) or since
+            if not any(at >= asked for at in sent[username]):
                 out[username] = SILENT
         return out
 

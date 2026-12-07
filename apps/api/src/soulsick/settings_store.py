@@ -32,7 +32,8 @@ class HunterSettings(BaseModel):
     # A preference, not a limit (0 = none): a heavier folder is kept but ranked after the lighter ones
     preferred_album_mb: int = Field(0, ge=0)
     download_covers: bool = True
-    # When an album download counts as stuck (shown to you, nothing automatic)
+    # When an album download counts as stuck (shown to you). A source none of whose files received
+    # anything for stuck_no_progress_minutes is also replaced, when another peer has the tracks
     stuck_no_progress_minutes: int = Field(10, ge=1)
     stuck_queue_minutes: int = Field(30, ge=1)
     # Flagged from this attempt on (0 = never)

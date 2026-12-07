@@ -161,6 +161,21 @@ def test_notation_rapide_avec_beaucoup_d_editions():
     assert not res[0].rejected and res[0].detail["match"]["tracks_matched"] == 3
 
 
+def test_un_muet_en_meilleur_format_passe_apres_un_inconnu():
+    rel = ReleaseOption(1, "Nevermind", TRACKS)
+    flac = [RemoteFile(f"u\\Nevermind\\0{i+1} - {t.title}.flac", bit_depth=16, duration=int(t.length_s))
+            for i, t in enumerate(TRACKS)]
+    mp3 = [RemoteFile(f.filename.replace(".flac", ".mp3"), bitrate=320, duration=f.duration) for f in flac]
+    silent = {"muet": "silent"}
+    profile = ["flac", "mp3-320", "mp3-v0", "mp3-256"]
+    cands = rank_candidates([_peer("muet", flac), _peer("inconnu", mp3)], [rel], profile, records=silent)
+    assert [c.username for c in cands] == ["inconnu", "muet"]
+    assert cands[1].score > cands[0].score, "le score dit la qualité, l'ordre la fiabilité"
+    # Seul, il reste proposé
+    alone = rank_candidates([_peer("muet", flac)], [rel], profile, records=silent)
+    assert [c.rejected for c in alone] == [False]
+
+
 # --- un fichier d'un autre album ne compte pas pour une piste sur son seul numéro ------
 
 

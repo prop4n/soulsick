@@ -444,6 +444,12 @@ async def get_album(rid: int, core: Core = Depends(get_core)) -> dict:
                 )
             ).scalars()
         )
+    # A peer that stayed silent last time is listed after the others (what it is sending now is not)
+    silent = await core.coverage.silent_peers(cands)
+    cands.sort(key=lambda c: (
+        c.status == CandidateStatus.REJECTED,
+        c.username in silent and c.status in (CandidateStatus.PROPOSED, CandidateStatus.FAILED),
+    ))
     return rg_dict(rg, artist) | {
         "releases": [release_dict(r) for r in releases],
         "candidates": [candidate_dict(c) for c in cands],
