@@ -21,6 +21,7 @@ from ..models import (
     Artist,
     Candidate,
     CandidateStatus,
+    Event,
     LibraryFile,
     QualityProfile,
     ReleaseGroup,
@@ -29,7 +30,7 @@ from ..models import (
     TransferState,
 )
 from ..quality import FORMAT_LABELS, extension_of, is_audio, is_better_or_equal
-from ..scoring import SILENT, PeerResult, ReleaseOption, ScoredCandidate, rank_candidates, unique_tracklists
+from ..scoring import PeerResult, ReleaseOption, ScoredCandidate, rank_candidates, unique_tracklists
 from ..slsk.engine import EngineUnavailable
 from .coverage import ACTIVE
 
@@ -41,6 +42,9 @@ log = logging.getLogger(__name__)
 TERMINAL = {TransferState.COMPLETE, TransferState.FAILED, TransferState.ABORTED}
 STALL_MINUTES = 30
 RETRY_HOURS = 12
+# A source without a byte for this long, and nobody left to replace it: dropped, Soulseek is
+# searched again (at most once per album every RETRY_HOURS)
+SILENT_DROP_MINUTES = 5
 # What a peer answers when asking again is pointless: the file is not in its shares (any more),
 # or it does not want us. The other refusals (a read error, a full queue) can pass.
 FINAL_REFUSALS = ("file not shared", "banned", "blocked country", "disallowed extension", "pending shutdown")
@@ -114,6 +118,8 @@ class HunterService:
         self._relieving: set[int] = set()
         self._relief_tried: dict[int, set[int]] = {}
         self.relief_poll = 5.0
+        # Connected to Soulseek without interruption since then: a peer is not blamed for our outage
+        self._online_since: datetime | None = None
         self.current: dict | None = None
         self.last_run_at: datetime | None = None
         self.next_run_at: datetime | None = None
@@ -133,6 +139,7 @@ class HunterService:
     async def tick(self) -> None:
         await self.check_stalled()
         await self.core.transfers.check_stuck()
+        await self.check_stopped()
         cfg = (await self.core.settings.get()).hunter
         now = datetime.now(UTC)
         if not cfg.enabled:
@@ -393,7 +400,7 @@ class HunterService:
                     c.reject_reason = M(
                         "reject.not_better", format=FORMAT_LABELS.get(rg.imported_format, rg.imported_format)
                     )
-            scored.sort(key=lambda c: (c.rejected, -c.score))
+            scored.sort(key=lambda c: c.rank_key)
         return scored
 
     # --- Download ---------------------------------------------------------
@@ -526,18 +533,19 @@ class HunterService:
 
     async def _contestants(self, valid_ids: list[int], n: int) -> list[int]:
         """The best source, and the next ones worth as much: same format, a score at most
-        10 points lower, one per peer, none that stayed silent last time."""
+        10 points lower, one per peer, none that stayed silent last time (unless all did)."""
         if n < 2:
             return valid_ids[:1]
         async with self.core.db.session() as s:
             rows = {c.id: c for c in (await s.execute(select(Candidate).where(Candidate.id.in_(valid_ids)))).scalars()}
         best = rows[valid_ids[0]]
+        silent = await self.core.coverage.silent_peers(list(rows.values()))
         out, peers = [best.id], {best.username}
         for cid in valid_ids[1:]:
             c = rows[cid]
             if c.username in peers or c.format != best.format or (c.score or 0) < (best.score or 0) - 10:
                 continue
-            if ((c.score_detail or {}).get("peer") or {}).get("record") == SILENT:
+            if c.username in silent and best.username not in silent:
                 continue
             out.append(cid)
             peers.add(c.username)
@@ -642,6 +650,7 @@ class HunterService:
     async def relief_loop(self) -> None:
         while True:
             try:
+                self._watch_connection()
                 await self.check_silent()
             except asyncio.CancelledError:
                 raise
@@ -649,13 +658,35 @@ class HunterService:
                 log.exception("relief loop")
             await asyncio.sleep(self.relief_poll)
 
+    def _watch_connection(self) -> None:
+        if not self.core.engine.logged_in:
+            self._online_since = None
+        elif self._online_since is None:
+            self._online_since = datetime.now(UTC)
+
+    def _online_for(self, delay: timedelta) -> bool:
+        self._watch_connection()
+        return self._online_since is not None and datetime.now(UTC) - self._online_since >= delay
+
+    async def _peer_moves(self, username: str, since: datetime) -> bool:
+        """This peer sent us something since then (for any album: peers send one file at a time),
+        or our place in its queue improved."""
+        async with self.core.db.session() as s:
+            rows = list((await s.execute(select(Transfer).where(
+                Transfer.direction == "download", Transfer.username == username,
+                Transfer.state.not_in([TransferState.FAILED, TransferState.ABORTED]),
+            ))).scalars())
+        return any(
+            at and _aware(at) >= since for t in rows for at in (t.started_at, t.completed_at, self.core.transfers.moved_at(t.id))
+        )
+
     async def check_silent(self) -> None:
         """A source that has sent nothing `race_seconds` after its files were asked (accepted
-        or not) gets the race too: its first track is asked from other sources of the same
-        edition and in the same format, while it keeps its place. Measured on the
+        or not) gets the race too: its first track is asked from other sources, of the same
+        edition and format if possible (see _replacements), while it keeps its place. Measured on the
         homelab: of the sources that ever sent, 92 % did within a minute, none after 5."""
         cfg = (await self.core.settings.get()).hunter
-        if cfg.race_peers < 2:
+        if cfg.race_peers < 2 or not self.core.engine.logged_in:
             return
         limit = datetime.now(UTC) - timedelta(seconds=cfg.race_seconds)
         silent: list[int] = []
@@ -668,7 +699,9 @@ class HunterService:
                 if not ts or any(t.state == TransferState.PAUSED for t in ts):
                     continue  # paused by you: not a silent peer
                 if any(t.state == TransferState.COMPLETE or t.started_at or t.bytes_transferred for t in ts):
-                    continue  # it sends (or did): slow is another matter
+                    continue  # it sends (or did): see check_stopped
+                if _is_complement(c, ts):
+                    continue  # only some tracks asked: a race would ask the whole album again
                 if all(t.state in TERMINAL for t in ts):
                     continue
                 if max(_aware(t.requested_at or t.created_at) for t in ts) > limit:
@@ -678,9 +711,9 @@ class HunterService:
             await self._relieve(cid, cfg)
 
     async def _replacements(self, candidate_id: int, n: int) -> list[int]:
-        """Other sources for the same edition and in the same format (a better one is heavier:
-        FLAC 24-bit weighs about 4 times FLAC 16-bit), not tried for it
-        yet, one per peer, none that stayed silent last time; best score first."""
+        """Other sources, not tried for it yet, one per peer, none that stayed silent last time;
+        best score first. The same edition and format first; nobody left there, another edition
+        in that format; then a lighter format (see _relief_tier)."""
         async with self.core.db.session() as s:
             inc = await s.get(Candidate, candidate_id)
             if not inc:
@@ -692,19 +725,19 @@ class HunterService:
                     Candidate.username != inc.username,
                 ).order_by(Candidate.score.desc())
             )).scalars())
-            username, release, fmt = inc.username, inc.matched_release_id, inc.format
         tried = self._relief_tried.setdefault(candidate_id, set())
-        props = [
-            c for c in props
-            if c.id not in tried and c.id not in self._racing
-            and (release is None or c.matched_release_id == release)
-            and c.format == fmt
-        ]
-        records = await self.core.peers.track_records({c.username for c in props})
+        silent = await self.core.coverage.silent_peers(props)
+        tiers = {
+            c.id: tier for c in props
+            if c.id not in tried and c.id not in self._racing and c.username not in silent
+            and (tier := _relief_tier(inc, c)) is not None
+        }
+        # One tier per round: a lighter format does not win over the same one by a few seconds
+        tier = min(tiers.values(), default=None)
         out: list[int] = []
-        peers = {username}
+        peers = {inc.username}
         for c in props:
-            if c.username in peers or records.get(c.username) == SILENT:
+            if c.username in peers or tiers.get(c.id, -1) != tier:
                 continue
             out.append(c.id)
             peers.add(c.username)
@@ -719,7 +752,8 @@ class HunterService:
         if candidate_id in self._relieving:
             return  # started meanwhile (the loop and a direct call)
         if not subs:
-            return  # nobody else (left): it keeps waiting, as before
+            await self._search_again(candidate_id, cfg)
+            return
         self._relief_tried[candidate_id].update(subs)
         self._relieving.add(candidate_id)
         self._racing.update(subs)
@@ -790,6 +824,111 @@ class HunterService:
                 await self.start_download(winner, by="auto")
         finally:
             await self._release(subs)
+
+    async def _search_again(self, candidate_id: int, cfg) -> None:
+        """Nobody (left) to replace a source that sends nothing: after SILENT_DROP_MINUTES it is
+        dropped and Soulseek is searched again, at most once per album every RETRY_HOURS. It keeps
+        its place while our turn in its queue gets closer, or another source brings the album."""
+        delay = timedelta(minutes=SILENT_DROP_MINUTES)
+        now = datetime.now(UTC)
+        if not cfg.enabled or not self._online_for(delay):
+            return
+        async with self.core.db.session() as s:
+            c = await s.get(Candidate, candidate_id)
+            rg = await s.get(ReleaseGroup, c.release_group_id) if c else None
+            if not c or not rg or c.status != CandidateStatus.CHOSEN:
+                return
+            ts = list((await s.execute(select(Transfer).where(Transfer.candidate_id == candidate_id))).scalars())
+            if max(_aware(t.requested_at or t.created_at) for t in ts) > now - delay:
+                return
+            others = (await s.execute(select(Candidate.id).where(
+                Candidate.release_group_id == rg.id, Candidate.status == CandidateStatus.CHOSEN, Candidate.id != c.id,
+            ).limit(1))).first()
+            again = (await s.execute(select(Event.id).where(
+                Event.release_group_id == rg.id, Event.kind == "download.relief_search",
+                Event.ts >= now - timedelta(hours=RETRY_HOURS),
+            ).limit(1))).first()
+            if others or again:
+                return
+            # Already shelved, and this version was no better: you asked for the album again
+            replace = bool(rg.imported_format) and is_better_or_equal(rg.imported_format, c.format)
+        if await self._peer_moves(c.username, now - delay):
+            return
+        reason = M("reason.silent_search", peer=c.username)
+        dropped = await self._drop_source(candidate_id, reason, file_reason=reason)
+        if dropped is None:
+            return
+        self._relief_tried.pop(candidate_id, None)
+        await self.core.journal.emit(
+            "download.relief_search",
+            M("download.relief_search", label=dropped["label"], peer=c.username, minutes=SILENT_DROP_MINUTES),
+            level="warning", release_group_id=rg.id, candidate_id=candidate_id,
+        )
+        await self._set_status(rg.id, AlbumStatus.WANTED, reason)
+        asyncio.create_task(self.hunt(rg.id, "auto", replace=replace))
+
+    # --- A source that stopped on the way ---------------------------------
+
+    async def check_stopped(self) -> None:
+        """A source that sent something, then nothing for `stuck_no_progress_minutes` on any of
+        its files: what arrived is kept, the rest is asked from another peer. Nobody else has
+        it: the source keeps its place. Same for a source asked only some tracks (it took over
+        from such a one) that never sent them."""
+        cfg = (await self.core.settings.get()).hunter
+        delay = timedelta(minutes=cfg.stuck_no_progress_minutes)
+        if not self._online_for(delay):
+            return
+        since = datetime.now(UTC) - delay
+        stopped: list[Candidate] = []
+        async with self.core.db.session() as s:
+            chosen = list((await s.execute(select(Candidate).where(Candidate.status == CandidateStatus.CHOSEN))).scalars())
+            for c in chosen:
+                if c.id in self._racing or c.id in self._relieving:
+                    continue
+                ts = list((await s.execute(select(Transfer).where(Transfer.candidate_id == c.id))).scalars())
+                if any(t.state == TransferState.PAUSED for t in ts):
+                    continue
+                if all(t.state in TERMINAL or _is_extra(t.remote_path) for t in ts):
+                    continue
+                sent = any(t.state == TransferState.COMPLETE or t.started_at or t.bytes_transferred for t in ts)
+                if not sent and not _is_complement(c, ts):
+                    continue  # silent from the start: see check_silent
+                # A file that just failed is being retried: it counts as moving too
+                if max(_aware(at) for t in ts for at in (t.requested_at or t.created_at, t.completed_at) if at) > since:
+                    continue
+                stopped.append(c)
+        for c in stopped:
+            if await self._peer_moves(c.username, since):
+                continue
+            try:
+                to = await self._stopped_replacement(c)
+                if to is not None:
+                    await self.switch_peer(c.id, to=to, stopped_minutes=cfg.stuck_no_progress_minutes)
+            except (UserError, EngineUnavailable) as e:
+                log.info("replacing %s: %s", c.username, e)
+
+    async def _stopped_replacement(self, c: Candidate) -> int | None:
+        """The peer to ask the rest of a stopped source from: it has all of it, in the same format
+        (or else a lighter one). Never one already tried for this album (two peers that both stop
+        would pass it to each other forever) nor one that stayed silent last time."""
+        alts = await self.core.coverage.alternatives(c.id, limit=None)
+        async with self.core.db.session() as s:
+            pending = [
+                t for t in (await s.execute(select(Transfer).where(
+                    Transfer.candidate_id == c.id, Transfer.state.not_in(list(TERMINAL)),
+                ))).scalars() if not _is_extra(t.remote_path)
+            ]
+            ids = [a["candidate_id"] for a in alts["alternatives"]
+                   if a["status"] == CandidateStatus.PROPOSED and a["username"] != c.username
+                   and a["tracks"] >= min(len(pending), alts["missing"])]
+            rows = {x.id: x for x in (await s.execute(select(Candidate).where(Candidate.id.in_(ids)))).scalars()}
+        silent = await self.core.coverage.silent_peers(list(rows.values()))
+        fit = [
+            (rows[i].format != c.format, i) for i in ids
+            if i not in self._racing and rows[i].username not in silent and _relief_tier(c, rows[i]) is not None
+        ]
+        # min is stable: the best alternative of the same format, else of a lighter one
+        return min(fit, key=lambda x: x[0])[1] if fit else None
 
     async def _probe(self, candidate_id: int) -> int | None:
         """Asks only the first track of a source; returns its transfer."""
@@ -990,8 +1129,8 @@ class HunterService:
                 await s.commit()
 
     async def _relay_refused(self, rg_id: int, from_id: int) -> list[int]:
-        """The album's missing tracks, asked to the other peers that have them: best first (same
-        format, then whole coverage, free slot, score), never a peer where that very file already
+        """The album's missing tracks, asked to the other peers that have them: best first (not
+        silent last time, same format, then whole coverage, free slot, score), never a peer where that very file already
         failed or was cancelled. Returns the tracks relayed."""
         cover = await self.core.coverage.album(rg_id, offers=None)
         want = {t["track_id"] for t in cover["tracks"] if t["state"] == "missing"}
@@ -1000,6 +1139,7 @@ class HunterService:
         async with self.core.db.session() as s:
             src = await s.get(Candidate, from_id)
             fmt = src.format if src else None
+            cands = list((await s.execute(select(Candidate).where(Candidate.release_group_id == rg_id))).scalars())
             dead = {
                 (cid, path) for cid, path in await s.execute(
                     select(Transfer.candidate_id, Transfer.remote_path).where(
@@ -1009,7 +1149,8 @@ class HunterService:
                 )
             }
         fillers = [f for f in cover["fillers"] if f["status"] != CandidateStatus.REJECTED]
-        fillers.sort(key=lambda f: f["format"] != fmt)  # stable: keeps coverage's order otherwise
+        silent = await self.core.coverage.silent_peers(cands)
+        fillers.sort(key=lambda f: (f["username"] in silent, f["format"] != fmt))  # stable: keeps coverage's order otherwise
         relayed: list[int] = []
         for f in fillers:
             tids = [
@@ -1265,9 +1406,12 @@ class HunterService:
             self.core.hub.publish("transfer", {"id": tid, "state": TransferState.ABORTED, "speed": 0, "stuck": False})
         return out
 
-    async def switch_peer(self, candidate_id: int, to: int | None = None, search: bool = False) -> int:
+    async def switch_peer(
+        self, candidate_id: int, to: int | None = None, search: bool = False, stopped_minutes: int | None = None,
+    ) -> int:
         """Switches a downloading source to another peer: what arrived is kept, the tracks not received
-        yet are asked to `to` (or a new search is started). Returns the number of tracks asked."""
+        yet are asked to `to` (or a new search is started). Returns the number of tracks asked.
+        `stopped_minutes`: not by you, the source sent nothing more for that long (check_stopped)."""
         async with self.core.db.session() as s:
             c = await s.get(Candidate, candidate_id)
             if not c:
@@ -1277,13 +1421,15 @@ class HunterService:
         track_ids: list[int] = []
         new_peer = None
         if not search:
-            alts = await self.core.coverage.alternatives(candidate_id)
+            alts = await self.core.coverage.alternatives(candidate_id, limit=None)
             target = next((a for a in alts["alternatives"] if a["candidate_id"] == to), None)
             if target is None:
                 raise UserError("error.no_tracks_for_peer")
             track_ids, new_peer = target["track_ids"], target["username"]
         reason = M("reason.switched", peer=new_peer) if new_peer else M("reason.switched_search", peer=c.username)
-        dropped = await self._drop_source(candidate_id, reason)
+        if stopped_minutes:
+            reason = M("reason.stopped", peer=new_peer)
+        dropped = await self._drop_source(candidate_id, reason, file_reason=reason if stopped_minutes else None)
         if dropped is None:
             raise UserError("error.source_not_active")
         if search:
@@ -1296,10 +1442,11 @@ class HunterService:
             asyncio.create_task(self.hunt(dropped["rg_id"], "manual"))
             return 0
         assert to is not None
+        kind = "download.stopped_replaced" if stopped_minutes else "download.switched"
         await self.core.journal.emit(
-            "download.switched",
-            M("download.switched", label=dropped["label"], old=dropped["username"], new=new_peer, n=len(track_ids)),
-            release_group_id=dropped["rg_id"], candidate_id=to,
+            kind,
+            M(kind, label=dropped["label"], old=dropped["username"], new=new_peer, n=len(track_ids), minutes=stopped_minutes),
+            level="warning" if stopped_minutes else "info", release_group_id=dropped["rg_id"], candidate_id=to,
         )
         return await self.complete_from(to, track_ids)
 
@@ -1331,17 +1478,8 @@ class HunterService:
                     t.error = M("transfer.source_failed").text
                     t.completed_at = datetime.now(UTC)
             targets = [(t.id, t.username, t.remote_path) for t in pending]
-            nxt = (
-                await s.execute(
-                    select(Candidate)
-                    .where(Candidate.release_group_id == rg.id, Candidate.status == CandidateStatus.PROPOSED)
-                    .order_by(Candidate.score.desc())
-                )
-            ).scalars().first()
             await s.commit()
             rg_id, label = rg.id, f"{artist.name} – {rg.title}"
-            next_id = nxt.id if nxt else None
-            next_label = f"{nxt.username} ({nxt.score}/100)" if nxt else None
 
         for tid, username, path in targets:
             if not abandon_pending:
@@ -1358,14 +1496,26 @@ class HunterService:
             "download.failed", M("download.failed", label=label, reason=reason), level="warning",
             release_group_id=rg_id, candidate_id=candidate_id,
         )
-        if try_next and next_id:
+        nxt = await self._fallbacks(rg_id) if try_next else []
+        if nxt:
             await self.core.journal.emit(
-                "hunt.fallback", M("hunt.fallback", label=label, next=next_label),
-                release_group_id=rg_id, candidate_id=next_id,
+                "hunt.fallback", M("hunt.fallback", label=label, next=f"{nxt[0].username} ({nxt[0].score}/100)"),
+                release_group_id=rg_id, candidate_id=nxt[0].id,
             )
-            await self.start_download(next_id, by="auto")
+            # Raced like the first choice, not one peer at a time
+            await self._start_best([c.id for c in nxt], (await self.core.settings.get()).hunter)
         else:
             await self._set_status(rg_id, AlbumStatus.WANTED, M("reason.last_failed", reason=reason))
+
+    async def _fallbacks(self, rg_id: int) -> list[Candidate]:
+        """The sources still proposed for this album, in the order of the hunt: the peers that did
+        not stay silent since, then the score."""
+        async with self.core.db.session() as s:
+            props = [c for c in (await s.execute(select(Candidate).where(
+                Candidate.release_group_id == rg_id, Candidate.status == CandidateStatus.PROPOSED,
+            ))).scalars() if c.id not in self._racing]
+        silent = await self.core.coverage.silent_peers(props)
+        return sorted(props, key=lambda c: (c.username in silent, -(c.score or 0)))
 
     async def check_stalled(self) -> None:
         """Drops a candidate when none of its files started within STALL_MINUTES and the peer
@@ -1413,6 +1563,27 @@ def _aware(dt: datetime) -> datetime:
 
 def _human_delay(seconds: float) -> str:
     return f"{round(seconds)} s" if seconds < 90 else f"{round(seconds / 60)} min"
+
+
+def _audio_size(c: Candidate) -> int:
+    return sum(f.get("size") or 0 for f in c.files if not f.get("extra"))
+
+
+def _relief_tier(source: Candidate, c: Candidate) -> int | None:
+    """How close a replacement is: 0 same edition and format, 1 same format, 2 a lighter format.
+    Never a heavier one (FLAC 24-bit weighs about 4 times FLAC 16-bit, WAV twice)."""
+    if c.format == source.format:
+        return 0 if source.matched_release_id in (None, c.matched_release_id) else 1
+    if source.format and c.format and is_better_or_equal(source.format, c.format) and _audio_size(c) <= _audio_size(source):
+        return 2
+    return None
+
+
+def _is_complement(c: Candidate, ts: list[Transfer]) -> bool:
+    """Only some tracks of its folder were asked, the others came from elsewhere (complete_from)."""
+    whole = _only_useful(c.files, (c.score_detail or {}).get("useful"))
+    asked = {t.remote_path for t in ts}
+    return any(is_audio(f["filename"]) and f["filename"] not in asked for f in whole)
 
 
 def _is_extra(path: str) -> bool:

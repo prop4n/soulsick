@@ -5,6 +5,7 @@ Score sur 100 :
 - 30 pts : rang du format dans le profil qualité
 - 20 pts : disponibilité du pair (ce qu'il a fait les fois d'avant, slot libre, file d'attente, vitesse)
 Un dossier plus lourd que la taille préférée perd OVERSIZE_PENALTY points.
+Un pair resté muet la dernière fois passe après tous les autres, quel que soit son score.
 """
 
 import re
@@ -90,6 +91,13 @@ class ScoredCandidate:
     @property
     def rejected(self) -> bool:
         return self.reject_reason is not None
+
+    @property
+    def rank_key(self) -> tuple:
+        """Valid first, then the peers that did not stay silent last time, then the score: the
+        best folder is worth nothing at a peer that does not send."""
+        silent = (self.detail.get("peer") or {}).get("record") == SILENT
+        return (self.rejected, silent, -self.score)
 
 
 def group_key(path: str) -> str:
@@ -315,5 +323,5 @@ def rank_candidates(
         )
         for c in group_results(results)
     ]
-    cands.sort(key=lambda c: (c.rejected, -c.score))
+    cands.sort(key=lambda c: c.rank_key)
     return cands

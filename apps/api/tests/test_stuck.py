@@ -1,6 +1,6 @@
 """Téléchargements bloqués : détection, et changement de pair en gardant ce qui est arrivé."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from fakes import TRACKS, peer_with_album
 from sqlalchemy import select
@@ -213,3 +213,100 @@ async def test_retour_a_un_pair_deja_quitte_l_album_est_range(ctx):  # noqa: F81
         return (await client.get(f"/api/albums/{rid}")).json()["status"] == "imported"
 
     await wait_for(imported)
+
+
+FILE3 = f"03 - {TRACKS[2][0]}.flac"
+
+
+async def _stopped_after_track1(client, core, engine, peers=("goodpeer", "otherpeer")):
+    """goodpeer envoie la piste 1 puis plus rien, depuis 20 minutes."""
+    await client.post("/api/auth/setup", json={"username": "admin", "password": "motdepasse"})
+    r = await client.post("/api/artists", json={"mbid": "x", "primary_types": ["album"], "monitor": "all"})
+    rid = next(rg["id"] for rg in (await client.get(f"/api/artists/{r.json()['id']}")).json()["release_groups"]
+               if rg["title"] == "Nevermind")
+    engine.results = [peer_with_album(p) for p in peers]
+    for f in (FILE2, FILE3):
+        engine.script[f"goodpeer:{f}"] = ["hold"]
+    await hunt_only(core, rid)
+    cands = {c["username"]: c["id"] for c in (await client.get(f"/api/albums/{rid}")).json()["candidates"]}
+    await client.post(f"/api/candidates/{cands['goodpeer']}/approve")
+
+    async def one_done():
+        async with core.db.session() as s:
+            ts = list((await s.execute(select(Transfer).where(Transfer.state == "complete"))).scalars())
+        return len(ts) == 1
+
+    await wait_for(one_done)
+    await _age(core, rid)
+    return rid, cands
+
+
+async def _age(core, rid, minutes=20):
+    ago = datetime.now(UTC) - timedelta(minutes=minutes)
+    core.hunter._online_since = ago
+    core.transfers._watch.clear()
+    async with core.db.session() as s:
+        for t in (await s.execute(select(Transfer).where(Transfer.release_group_id == rid))).scalars():
+            t.created_at = t.requested_at = ago
+            t.started_at = ago if t.started_at else None
+            t.completed_at = ago if t.completed_at else None
+        await s.commit()
+
+
+async def _statuses(client, rid):
+    return {c["username"]: c["status"] for c in (await client.get(f"/api/albums/{rid}")).json()["candidates"]}
+
+
+async def test_source_arretee_en_route_remplacee(ctx):  # noqa: F811
+    client, core, engine, env = ctx
+    rid, _ = await _stopped_after_track1(client, core, engine)
+    await core.hunter.check_stopped()
+
+    async def imported():
+        return (await client.get(f"/api/albums/{rid}")).json()["status"] == "imported"
+
+    await wait_for(imported)
+    asked = sorted(p.rsplit("\\", 1)[-1] for u, p, _ in engine.downloads if u == "otherpeer")
+    assert asked == [FILE2, FILE3], "la piste reçue est gardée"
+    events = (await client.get("/api/events", params={"release_group_id": rid})).json()
+    assert any(e["kind"] == "download.stopped_replaced" for e in events)
+
+
+async def test_source_arretee_le_remplacant_muet_est_remplace_aussi(ctx):  # noqa: F811
+    """Sans redemander l'album entier, ni revenir au premier."""
+    client, core, engine, env = ctx
+    for f in (FILE2, FILE3):
+        engine.script[f"otherpeer:{f}"] = ["hold"]
+    rid, _ = await _stopped_after_track1(client, core, engine, ("goodpeer", "otherpeer", "third"))
+    await core.hunter.check_stopped()
+    assert (await _statuses(client, rid))["otherpeer"] == "chosen"
+    await _age(core, rid)
+    await core.hunter.check_silent()
+    await core.hunter.check_stopped()
+
+    async def imported():
+        return (await client.get(f"/api/albums/{rid}")).json()["status"] == "imported"
+
+    await wait_for(imported)
+    assert sorted(p.rsplit("\\", 1)[-1] for u, p, _ in engine.downloads if u == "third") == [FILE2, FILE3]
+
+
+async def test_source_arretee_sans_remplacant_garde_sa_place(ctx):  # noqa: F811
+    client, core, engine, env = ctx
+    rid, _ = await _stopped_after_track1(client, core, engine, ("goodpeer",))
+    await core.hunter.check_stopped()
+    assert (await _statuses(client, rid))["goodpeer"] == "chosen"
+
+
+async def test_source_qui_avance_ou_en_pause_pas_remplacee(ctx):  # noqa: F811
+    client, core, engine, env = ctx
+    rid, _ = await _stopped_after_track1(client, core, engine)
+    async with core.db.session() as s:
+        t2 = (await s.execute(select(Transfer).where(Transfer.remote_path.endswith(FILE2)))).scalar_one()
+    await _update(core, t2, TransferState.TRANSFERRING, 10)
+    await core.hunter.check_stopped()
+    assert (await _statuses(client, rid))["goodpeer"] == "chosen", "il avance"
+    assert (await client.post(f"/api/transfers/{t2.id}/pause")).status_code == 200
+    await _age(core, rid)
+    await core.hunter.check_stopped()
+    assert (await _statuses(client, rid))["goodpeer"] == "chosen", "en pause"

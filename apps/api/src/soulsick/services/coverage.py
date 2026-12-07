@@ -10,6 +10,7 @@ from sqlalchemy import select
 from ..matching import FileRef, TrackRef, has_title, match_files
 from ..models import Artist, Candidate, CandidateStatus, LibraryFile, Release, ReleaseGroup, Transfer
 from ..quality import ALL_FORMATS, is_audio, is_better_or_equal
+from ..scoring import SILENT
 
 if TYPE_CHECKING:
     from ..core import Core
@@ -118,6 +119,8 @@ class CoverageService:
                 }
             )
 
+        # Peers that stayed silent last time are offered last
+        silent = await self.silent_peers(cands) if offers != 0 else set()
         if offers != 0:
             # Who else has each track, to take it from them (« Prendre chez… »): any peer of this
             # album but the one already bringing it
@@ -126,7 +129,7 @@ class CoverageService:
                 (t["track_id"], x["candidate_id"]) for t in tracks for x in t["sources"]
                 if x["state"] == "complete" or x["state"] in ACTIVE
             }
-            for c in sorted(cands, key=lambda c: -c.score)[:60]:
+            for c in sorted(cands, key=lambda c: (c.username in silent, -c.score))[:60]:
                 for tid, f in _track_map(c, release, artist.name).items():
                     if (tid, c.id) not in providers:
                         holders[tid].append({
@@ -135,7 +138,9 @@ class CoverageService:
                             "has_free_slots": c.has_free_slots, "queue_size": c.queue_size, "avg_speed": c.avg_speed,
                         })
             for t in tracks:
-                t["holders"] = sorted(holders[t["track_id"]], key=lambda h: not h["has_free_slots"])[:6]
+                t["holders"] = sorted(
+                    holders[t["track_id"]], key=lambda h: (h["username"] in silent, not h["has_free_slots"])
+                )[:6]
 
         missing_ids = {t["track_id"] for t in tracks if t["state"] == "missing"}
         # Tracks to upgrade, with the format they have now: only better files are offered
@@ -143,7 +148,8 @@ class CoverageService:
         fillers, upgraders = [], []
         if missing_ids or upgrade_fmt:
             titles = {x.id: x.title for x in release.tracks}
-            for c in sorted((c for c in cands if c.status in FILLER_STATUSES), key=lambda c: -c.score)[:60]:
+            offered = (c for c in cands if c.status in FILLER_STATUSES)
+            for c in sorted(offered, key=lambda c: (c.username in silent, -c.score))[:60]:
                 m = _track_map(c, release, artist.name)
                 info = {
                     "candidate_id": c.id, "username": c.username, "directory": c.directory,
@@ -165,7 +171,9 @@ class CoverageService:
                 if better:
                     upgraders.append(info | {"tracks": sorted(better, key=lambda x: x["track_id"])})
             for lst in (fillers, upgraders):
-                lst.sort(key=lambda f: (-len(f["tracks"]), not f["has_free_slots"], -f["score"]))
+                lst.sort(key=lambda f: (
+                    f["username"] in silent, -len(f["tracks"]), not f["has_free_slots"], -f["score"],
+                ))
         received_formats = sorted(
             {x["format"] for t in tracks for x in t["sources"] if x["state"] == "complete" and x["format"]}
         )
@@ -179,7 +187,11 @@ class CoverageService:
             "upgraders": upgraders[:offers],
         }
 
-    async def alternatives(self, candidate_id: int) -> dict:
+    async def silent_peers(self, cands: list[Candidate]) -> set[str]:
+        records = await self.core.peers.track_records({c.username for c in cands})
+        return {u for u, r in records.items() if r == SILENT}
+
+    async def alternatives(self, candidate_id: int, limit: int | None = 8) -> dict:
         """Other peers that have tracks this source has not delivered yet (to switch peer).
 
         A track counts when it is neither received nor shelved, and no OTHER source is fetching it.
@@ -217,7 +229,8 @@ class CoverageService:
                     "status": c.status, "has_free_slots": c.has_free_slots, "queue_size": c.queue_size,
                     "avg_speed": c.avg_speed, "tracks": len(got), "track_ids": got,
                 })
-        # Whole album first, then a free slot, then the best score
-        alts.sort(key=lambda a: (-a["tracks"], not a["has_free_slots"], -a["score"]))
-        out["alternatives"] = alts[:8]
+        # Not silent last time, then whole album first, then a free slot, then the best score
+        silent = await self.silent_peers(cands)
+        alts.sort(key=lambda a: (a["username"] in silent, -a["tracks"], not a["has_free_slots"], -a["score"]))
+        out["alternatives"] = alts[:limit]
         return out
